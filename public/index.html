@@ -215,6 +215,18 @@
 
     /* SVG ICONS */
     .icon { width: 1em; height: 1em; display: inline-block; vertical-align: middle; fill: currentColor; }
+
+    /* NETLIFY BADGE: Netlify injects its free-tier badge as a fixed iframe at
+       bottom-right (z-index 2147483645), which covers the app's bottom menu.
+       Keep the badge visible but move and shrink it so navigation stays usable. */
+    #nl-badge-frame {
+      bottom: auto !important;
+      top: 68px !important;
+      right: 8px !important;
+      z-index: 50 !important;
+      transform: scale(0.55);
+      transform-origin: top right;
+    }
   </style>
 </head>
 <body>
