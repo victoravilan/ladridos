@@ -5,6 +5,27 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Persistent storage: Neon Postgres when a database URL is configured
+// (Netlify Neon extension sets NETLIFY_DATABASE_URL). Falls back to the
+// bundled JSON files for local development only.
+let sql = null;
+let DATABASE_URL = process.env.NETLIFY_DATABASE_URL || process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  try {
+    DATABASE_URL = require('@netlify/database').getConnectionString();
+  } catch (e) {
+    console.error('Netlify Database connection string not available:', e.message);
+  }
+}
+if (DATABASE_URL) {
+  try {
+    const { neon } = require('@neondatabase/serverless');
+    sql = neon(DATABASE_URL);
+  } catch (e) {
+    console.error('Neon driver not available:', e.message);
+  }
+}
+
 const JWT_SECRET = 'ladridos-secret-key-2026-victor-avilan';
 
 // Data paths - use local function data directory
@@ -14,9 +35,11 @@ const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
 
 // Ensure data files exist
 function ensureDataFiles() {
+  try {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(USERS_FILE)) fs.writeFileSync(USERS_FILE, '[]');
   if (!fs.existsSync(POSTS_FILE)) fs.writeFileSync(POSTS_FILE, '[]');
+  } catch (e) { console.error('Local data files unavailable:', e.message); }
 }
 
 // Helpers
@@ -26,6 +49,57 @@ function readJSON(filepath) {
 }
 function writeJSON(filepath, data) {
   fs.writeFileSync(filepath, JSON.stringify(data, null, 2));
+}
+
+// DB init: create tables and seed from the bundled JSON on first use,
+// so existing accounts and posts carry over to the database.
+let dbReady = null;
+async function initDB() {
+  if (!sql) return;
+  if (!dbReady) {
+    dbReady = (async () => {
+      await sql`CREATE TABLE IF NOT EXISTS ladridos_users (id text PRIMARY KEY, data jsonb NOT NULL)`;
+      await sql`CREATE TABLE IF NOT EXISTS ladridos_posts (id text PRIMARY KEY, data jsonb NOT NULL)`;
+      const u = await sql`SELECT COUNT(*)::int AS n FROM ladridos_users`;
+      if (u[0].n === 0) {
+        for (const user of seedUsers) {
+          await sql`INSERT INTO ladridos_users (id, data) VALUES (${user.id}, ${JSON.stringify(user)}::jsonb) ON CONFLICT (id) DO NOTHING`;
+        }
+      }
+      const p = await sql`SELECT COUNT(*)::int AS n FROM ladridos_posts`;
+      if (p[0].n === 0) {
+        for (const post of seedPosts) {
+          await sql`INSERT INTO ladridos_posts (id, data) VALUES (${post.id}, ${JSON.stringify(post)}::jsonb) ON CONFLICT (id) DO NOTHING`;
+        }
+      }
+    })().catch(e => { dbReady = null; throw e; });
+  }
+  await dbReady;
+}
+
+async function getUsers() {
+  if (!sql) return readJSON(USERS_FILE);
+  const rows = await sql`SELECT data FROM ladridos_users`;
+  return rows.map(r => r.data);
+}
+async function saveUsers(users) {
+  if (!sql) return writeJSON(USERS_FILE, users);
+  await sql`DELETE FROM ladridos_users`;
+  for (const user of users) {
+    await sql`INSERT INTO ladridos_users (id, data) VALUES (${user.id}, ${JSON.stringify(user)}::jsonb)`;
+  }
+}
+async function getPosts() {
+  if (!sql) return readJSON(POSTS_FILE);
+  const rows = await sql`SELECT data FROM ladridos_posts`;
+  return rows.map(r => r.data);
+}
+async function savePosts(posts) {
+  if (!sql) return writeJSON(POSTS_FILE, posts);
+  await sql`DELETE FROM ladridos_posts`;
+  for (const post of posts) {
+    await sql`INSERT INTO ladridos_posts (id, data) VALUES (${post.id}, ${JSON.stringify(post)}::jsonb)`;
+  }
 }
 
 // Password hashing
@@ -73,13 +147,21 @@ function toSafeUser(user) {
   return safe;
 }
 
-// Load breeds data from JSON (avoids eval which can fail in serverless)
+// Load breeds data. require() is used (instead of fs) so the Netlify
+// bundler traces and includes the file in the deployed function.
 let breedsData = [];
 try {
-  breedsData = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'breeds-data.json'), 'utf-8'));
+  breedsData = require('./data/breeds-data.json');
 } catch (e) {
   console.error('Error loading breeds:', e.message);
 }
+
+// Seed data for first DB initialization: existing accounts and posts.
+// Also loaded via require() so the bundler includes them.
+let seedUsers = [];
+let seedPosts = [];
+try { seedUsers = require('./data/users.json'); } catch (e) {}
+try { seedPosts = require('./data/posts.json'); } catch (e) {}
 
 // Pipicanes data
 const pipicanes = [
@@ -130,8 +212,7 @@ const demoPosts = [
   { autor: 'Ladridos Team', autorId: 'DEMO-0007', raza: 'Basset Hound', historia: 'Las orejas largas de los Basset Hounds no son solo adorables, les ayudan a captar mejor los olores!', archivo: '/videos/basset-orejas.mp4', tipoArchivo: 'video/mp4', likes: 25, esDemo: true, comentarios: [{ autor: 'Patricia', texto: 'Esas orejas son lo mas tierno del mundo', fecha: new Date().toISOString() }] }
 ];
 
-function initDemoPosts() {
-  const posts = readJSON(POSTS_FILE);
+async function initDemoPosts(posts) {
   const hasDemo = posts.some(p => p.esDemo);
   if (!hasDemo) {
     for (const dp of demoPosts) {
@@ -142,7 +223,7 @@ function initDemoPosts() {
         createdAt: new Date().toISOString()
       });
     }
-    writeJSON(POSTS_FILE, posts);
+    await savePosts(posts);
   }
 }
 
@@ -187,8 +268,11 @@ function parseMultipart(body, boundary) {
 
 // Main handler
 exports.handler = async (event, context) => {
-  ensureDataFiles();
-  initDemoPosts();
+  if (!sql) ensureDataFiles();
+  await initDB();
+  const users = await getUsers();
+  const posts = await getPosts();
+  await initDemoPosts(posts);
 
   const path_parts = event.path.split('/api/');
   const apiPath = '/' + (path_parts[1] || '').replace(/^\/+/, '');
@@ -220,7 +304,6 @@ exports.handler = async (event, context) => {
     const token = auth.replace('Bearer ', '');
     const decoded = verifyToken(token);
     if (!decoded) return null;
-    const users = readJSON(USERS_FILE);
     return users.find(u => u.id === decoded.id);
   };
 
@@ -245,7 +328,6 @@ exports.handler = async (event, context) => {
     const { nombre, email, password, nombrePerro, razaPerro, mesNacimiento, anioNacimiento } = body;
     if (!nombre || !email || !password) return sendJSON(400, { message: 'Nombre, email y password son requeridos' });
     if (password.length < 6) return sendJSON(400, { message: 'La contrasena debe tener al menos 6 caracteres' });
-    const users = readJSON(USERS_FILE);
     if (users.find(u => u.email.toLowerCase() === email.toLowerCase())) return sendJSON(400, { message: 'El usuario ya existe' });
     const userId = generateUserId(email);
     const newUser = {
@@ -258,7 +340,7 @@ exports.handler = async (event, context) => {
       createdAt: new Date().toISOString()
     };
     users.push(newUser);
-    writeJSON(USERS_FILE, users);
+    await saveUsers(users);
     const token = generateToken(newUser);
     return sendJSON(201, { message: 'Usuario creado', token, user: toSafeUser(newUser) });
   }
@@ -267,7 +349,6 @@ exports.handler = async (event, context) => {
   if (pathname === '/auth/login' && method === 'POST') {
     const { email, password } = body;
     if (!email || !password) return sendJSON(400, { message: 'Email y password son requeridos' });
-    const users = readJSON(USERS_FILE);
     const user = users.find(u => u.email.toLowerCase() === email.toLowerCase());
     if (!user || !verifyPasswordHash(password, user.password)) return sendJSON(400, { message: 'Credenciales invalidas' });
     const token = generateToken(user);
@@ -285,7 +366,6 @@ exports.handler = async (event, context) => {
   if (pathname === '/auth/profile' && method === 'PUT') {
     const authUser = getAuthUser();
     if (!authUser) return sendJSON(401, { message: 'No autorizado' });
-    const users = readJSON(USERS_FILE);
     const idx = users.findIndex(u => u.id === authUser.id);
     if (idx === -1) return sendJSON(404, { message: 'Usuario no encontrado' });
     if (body.nombre) users[idx].nombre = body.nombre;
@@ -294,31 +374,61 @@ exports.handler = async (event, context) => {
     if (body.mesNacimiento !== undefined) users[idx].perro.mesNacimiento = body.mesNacimiento;
     if (body.anioNacimiento !== undefined) users[idx].perro.anioNacimiento = body.anioNacimiento;
     if (body.comentarioPerro !== undefined) users[idx].perro.comentario = body.comentarioPerro;
-    writeJSON(USERS_FILE, users);
+    await saveUsers(users);
     return sendJSON(200, { user: toSafeUser(users[idx]) });
   }
 
   // Posts
   if (pathname === '/posts' && method === 'GET') {
-    const posts = readJSON(POSTS_FILE);
     return sendJSON(200, posts);
+  }
+
+  // Create post with a video already uploaded to Firebase Storage.
+  // Netlify only stores the metadata; the binary file never goes through
+  // this function (serverless filesystems are ephemeral).
+  if (pathname === '/posts' && method === 'POST') {
+    const authUser = getAuthUser();
+    if (!authUser) return sendJSON(401, { message: 'No autorizado' });
+    const { raza, historia, archivo, tipoArchivo, duracion, size, ancho, alto } = body;
+    if (!archivo || typeof archivo !== 'string' || !archivo.startsWith('https://')) {
+      return sendJSON(400, { message: 'Falta la URL del vídeo alojado' });
+    }
+    if (!raza || !historia) return sendJSON(400, { message: 'Raza e historia son requeridas' });
+    const newPost = {
+      id: 'post_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 5),
+      autor: authUser.nombre,
+      autorId: authUser.userId || authUser.id,
+      raza: String(raza).slice(0, 80),
+      historia: String(historia).slice(0, 2000),
+      archivo,
+      tipoArchivo: typeof tipoArchivo === 'string' && tipoArchivo.startsWith('video/') ? tipoArchivo : 'video/mp4',
+      duracion: Number(duracion) || 0,
+      size: Number(size) || 0,
+      ancho: Number(ancho) || 0,
+      alto: Number(alto) || 0,
+      likes: 0,
+      comentarios: [],
+      fecha: new Date().toISOString(),
+      createdAt: new Date().toISOString()
+    };
+    posts.unshift(newPost);
+    await savePosts(posts);
+    return sendJSON(201, { message: 'Publicación creada', post: newPost });
   }
 
   // Demo posts
   if (pathname === '/posts/demo' && method === 'POST') {
-    initDemoPosts();
-    const posts = readJSON(POSTS_FILE);
+    await initDemoPosts(posts);
     return sendJSON(200, { message: 'Posts demo listos', count: posts.filter(p => p.esDemo).length });
   }
 
   // Like
   const likeMatch = pathname.match(/^\/posts\/(.+)\/like$/);
   if (likeMatch && method === 'POST') {
-    const posts = readJSON(POSTS_FILE);
     const idx = posts.findIndex(p => p.id === likeMatch[1]);
     if (idx === -1) return sendJSON(404, { message: 'Post no encontrado' });
     posts[idx].likes = (posts[idx].likes || 0) + 1;
-    writeJSON(POSTS_FILE, posts);
+    await savePosts(posts);
     return sendJSON(200, { message: 'Like agregado', likes: posts[idx].likes });
   }
 
@@ -328,19 +438,17 @@ exports.handler = async (event, context) => {
     const user = getAuthUser();
     if (!user) return sendJSON(401, { message: 'No autorizado' });
     if (!body.texto?.trim()) return sendJSON(400, { message: 'Comentario vacio' });
-    const posts = readJSON(POSTS_FILE);
     const idx = posts.findIndex(p => p.id === commentMatch[1]);
     if (idx === -1) return sendJSON(404, { message: 'Post no encontrado' });
     if (!posts[idx].comentarios) posts[idx].comentarios = [];
     posts[idx].comentarios.push({ autor: user.nombre, texto: body.texto.trim(), fecha: new Date().toISOString() });
-    writeJSON(POSTS_FILE, posts);
+    await savePosts(posts);
     return sendJSON(200, { message: 'Comentario agregado', post: posts[idx] });
   }
 
   // User posts
   const userPostsMatch = pathname.match(/^\/posts\/user\/(.+)$/);
   if (userPostsMatch && method === 'GET') {
-    const posts = readJSON(POSTS_FILE);
     const userPosts = posts.filter(p => p.autorId === userPostsMatch[1]);
     return sendJSON(200, userPosts);
   }

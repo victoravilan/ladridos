@@ -3,5 +3,8 @@
   "version": "1.0.0",
   "description": "Ladridos API serverless function for Netlify",
   "main": "api.js",
-  "dependencies": {}
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "@netlify/database": "^2.0.4"
+  }
 }
