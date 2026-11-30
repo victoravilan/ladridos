@@ -337,6 +337,11 @@
 
     // Init
     async function init() {
+      // Las reglas de Firebase Storage exigen sesión iniciada para leer y subir
+      // vídeos. La sesión anónima se crea al arrancar y se reutiliza después.
+      try { await ensureFirebaseAuth(); }
+      catch (e) { console.warn('Sesión anónima de Firebase no disponible:', e.message); }
+
       // Restore session
       const token = localStorage.getItem('ladridos_token');
       if (token) {
